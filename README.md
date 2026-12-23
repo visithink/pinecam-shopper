@@ -6,7 +6,9 @@
 
 - GitHub：<https://github.com/visithink/pinecam-shopper>
 - Gitee：<https://gitee.com/1062752411/pinecam-shopper>
-- 演示视频：[docs/demo.mp4](docs/demo.mp4)
+- 演示视频：[docs/demo.mp4](docs/demo.mp4)（约 86 秒，1280×720，旁白 + 板端界面实拍）
+
+![封面](docs/poster.jpg)
 
 ![结论页 · 盐焗混合坚果](docs/screenshots/02-scan-red-nuts.jpg)
 ![对比页](docs/screenshots/04-compare.jpg)
