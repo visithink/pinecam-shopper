@@ -1,0 +1,8 @@
+id: pinecam_shopper
+name: Shelf Advisor
+name[zh]: 松果货架顾问
+version: 0.1.0
+icon: icon.png
+author: PineaCAM POC
+desc: Scan a food package label, check against family profile, show a green/yellow/red verdict
+desc[zh]: 拍包装看配料表，对照家庭档案给出绿黄红结论，可语音播报
