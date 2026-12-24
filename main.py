@@ -414,6 +414,211 @@ def compare_labels(la, va, lb, vb):
     return {'winner': winner, 'reason': reason, 'rows': rows, 'speech': speech}
 
 
+# ----------------------------------------------------------------------------- 模型判断 + 规则审核
+# 分工：MiniCPM-OCR 看清文字 → MiniCPM-V 结合家庭档案判断 → 规则只做审核。
+# 规则仍然出结论，但模型可以更严格，也可以解释为什么；规则负责否决模型的宽松结论。
+REASON_PROMPT = """你是这个家庭的选购顾问。下面是家庭档案和已经识别出的食品标签，
+请判断这件商品对这个家能不能买。
+
+家庭档案（成员、过敏原、忌口、每日额度）：
+{PROFILE}
+
+食品标签（字段缺失代表没识别到，不要补全，也不要自己换算）：
+{LABEL}
+
+判断顺序：
+1. 硬约束：家人过敏原（含“可能含有微量”）、家人忌口成分、包装异常（胀袋/破损）、已过期，任一命中就是 red。
+2. 糖和钠：先算“这一份占谁今日额度的百分之多少”，再参考每 100g 高糖（>15g）高钠（>600mg）。
+3. 都不触发是 green，只能少量吃是 yellow。
+4. 理由只能用标签或档案里出现过的数字，禁止编造；标签没标糖就写“未标示糖含量”。
+5. 最多 3 条理由，每条不超过 24 字，尽量点名是谁的限制。
+
+只输出一个 JSON 对象，不要解释、不要代码块：
+{"level": "red|yellow|green",
+ "headline": "不建议买|可以买，适量|可以买",
+ "reasons": [{"text": "含植脂末（妈妈 孕期避开）", "basis": "avoid", "members": ["妈妈"]}],
+ "suggestion": "给购买者的一句建议，不超过 20 字",
+ "confidence": 0.0,
+ "need_rescan": false,
+ "missing_info": []}
+basis 只能取 allergen / allergen_trace / avoid / sugar / sodium / packaging / expiry / other。"""
+
+HARD_CODES = ('allergen', 'allergen_trace', 'packaging', 'expired', 'sugar_budget')
+HARD_BASIS = ('allergen', 'allergen_trace', 'packaging', 'expiry')
+MODEL_MIN_CONF = 0.5
+REASON_ENABLED = os.environ.get('SHOPPER_REASON', '1') != '0'
+REASON_IMAGE = os.environ.get('SHOPPER_REASON_IMAGE') == '1'
+REASON_LOG = os.environ.get('SHOPPER_REASON_LOG', '')
+
+
+def chat_text(model, prompt, timeout=30):
+    req = {'model': model, 'messages': [{'role': 'user', 'content': prompt}], 'stream': False}
+    with post('/v1/chat/completions', req, timeout) as response:
+        data = json.loads(response.read(2 * 1024 * 1024))
+    answer = data['choices'][0]['message']['content']
+    if not isinstance(answer, str) or not answer.strip():
+        raise Notice('未收到文字，请重试')
+    return answer
+
+
+def model_reason(label, jpg):
+    """让 MiniCPM-V 结合家庭档案做判断；失败一律抛异常，由调用方退回规则。"""
+    prompt = (REASON_PROMPT.replace('{PROFILE}', json.dumps(PROFILE, ensure_ascii=False))
+              .replace('{LABEL}', json.dumps(label, ensure_ascii=False)))
+    started = time.monotonic()
+    text = chat(VLM_MODEL, prompt, jpg, 30) if REASON_IMAGE else chat_text(VLM_MODEL, prompt, 30)
+    data = extract_json(text)
+    if not isinstance(data, dict):
+        raise Notice('判断结果格式异常')
+    level = str(data.get('level', '')).strip().lower()
+    if level not in ('red', 'yellow', 'green'):
+        raise Notice('判断结论异常')
+    reasons = []
+    for item in data.get('reasons') or []:
+        if isinstance(item, str):
+            if item.strip():
+                reasons.append({'text': item.strip()[:60], 'basis': 'other', 'members': []})
+            continue
+        if not isinstance(item, dict):
+            continue
+        body = str(item.get('text') or '').strip()
+        if not body:
+            continue
+        basis = str(item.get('basis') or 'other').strip().lower()
+        reasons.append({'text': body[:60],
+                        'basis': basis if basis in ('allergen', 'allergen_trace', 'avoid', 'sugar',
+                                                    'sodium', 'packaging', 'expiry', 'other') else 'other',
+                        'members': [str(m) for m in (item.get('members') or [])]})
+    try:
+        confidence = float(data.get('confidence', 0.0))
+    except (TypeError, ValueError):
+        confidence = 0.0
+    return {'level': level,
+            'reasons': reasons[:3],
+            'suggestion': str(data.get('suggestion') or '').strip()[:40],
+            'confidence': max(0.0, min(1.0, confidence)),
+            'need_rescan': bool(data.get('need_rescan', False)),
+            'missing_info': [str(x) for x in (data.get('missing_info') or [])],
+            'latency_ms': int((time.monotonic() - started) * 1000)}
+
+
+def fact_numbers(label):
+    """给模型看过的事实里出现过的数字，用来核对模型有没有编数字。"""
+    blob = json.dumps(label, ensure_ascii=False) + json.dumps(PROFILE, ensure_ascii=False)
+    nums = set()
+    for m in _NUM_RE.findall(blob):
+        nums.add(m)
+        if '.' in m:
+            trimmed = m.rstrip('0').rstrip('.')
+            if trimmed:
+                nums.add(trimmed)
+    sugar = label['nutrition'].get('sugar_g')
+    if sugar is not None:
+        for m in PROFILE['members']:
+            limit = m['limits'].get('sugar_g')
+            if limit:
+                nums.add(str(int(round(sugar / limit * 100))))
+    nums.update(('100', '1000'))
+    return nums
+
+
+def _merge_lines(reason_lines, rule):
+    out, seen = [], {}
+    candidates = [(r['text'], None) for r in reason_lines]
+    candidates += [(f['text'], f['level']) for f in rule['findings'] if f['level'] in ('red', 'yellow')]
+    for text, level in candidates:
+        text = (text or '').strip()
+        if not text:
+            continue
+        core = text.split('（')[0].strip()
+        if core in seen:
+            index = seen[core]
+            if len(text) > len(out[index]['text']):
+                out[index] = {'text': text, 'level': out[index]['level']}
+            continue
+        seen[core] = len(out)
+        out.append({'text': text, 'level': level or rule['level']})
+        if len(out) >= 3:
+            break
+    if not out:
+        out = list(rule['lines'][:3])
+    return out
+
+
+def guard(label, rule, reason):
+    """审核层：硬约束否决、数字核对、低置信兜底。返回最终 verdict。"""
+    allowed = fact_numbers(label)
+    hits, kept = [], []
+    for item in reason['reasons']:
+        bad = [n for n in _NUM_RE.findall(item['text']) if n not in allowed]
+        if bad:
+            hits.append({'code': 'ungrounded_reason',
+                         'detail': '理由里有标签没有的数字 %s，已丢弃：%s' % (bad, item['text'])})
+            continue
+        kept.append(item)
+
+    rule_level, model_level = rule['level'], reason['level']
+    final, source = model_level, 'model'
+    if reason['confidence'] < MODEL_MIN_CONF and rule_level == 'red':
+        final, source = rule_level, 'rule'
+        hits.append({'code': 'low_confidence',
+                     'detail': '模型置信度 %.2f 偏低且规则判红，采用规则结论' % reason['confidence']})
+    elif LEVEL_RANK[model_level] < LEVEL_RANK[rule_level]:
+        hard = [f for f in rule['findings'] if f['code'] in HARD_CODES and f['level'] == 'red']
+        if hard:
+            final, source = 'red', 'model_guarded'
+            hits.append({'code': 'safety_override',
+                         'detail': '模型结论比硬约束宽松，已否决：' + '；'.join(f['text'] for f in hard)})
+        else:
+            final, source = rule_level, 'model_guarded'
+            hits.append({'code': 'soft_downgrade_blocked',
+                         'detail': '模型 %s 比规则 %s 宽松，按规则执行' % (model_level, rule_level)})
+    elif LEVEL_RANK[model_level] > LEVEL_RANK[rule_level]:
+        hits.append({'code': 'model_stricter',
+                     'detail': '模型 %s 比规则 %s 更严格，保留模型结论' % (model_level, rule_level)})
+    else:
+        hits.append({'code': 'agree', 'detail': '模型与规则一致：%s' % final})
+
+    lines = _merge_lines(kept, rule)
+    for line in lines:
+        if line['level'] not in ('red', 'yellow', 'green'):
+            line['level'] = final
+    findings = list(rule['findings']) + [
+        {'level': final, 'code': 'model', 'text': r['text'], 'members': r['members']} for r in kept]
+
+    top = lines[0]['text']
+    headline = LEVEL_LABEL[final]
+    if final == 'green':
+        speech = '%s，可以买。%s。' % (label['name'], top)
+    else:
+        speech = '%s，%s。%s。' % (label['name'], headline, top)
+    suggestion = reason['suggestion'].rstrip('。')
+    if suggestion and final != 'green' and len(speech) < 55:
+        speech += suggestion + '。'
+
+    return {'level': final, 'headline': headline, 'lines': lines, 'speech': speech,
+            'findings': findings, 'decision_source': source,
+            'guardrail': {'source': source, 'rule_level': rule_level, 'model_level': model_level,
+                          'model_confidence': reason['confidence'],
+                          'model_latency_ms': reason['latency_ms'], 'hits': hits}}
+
+
+def log_reason(label, verdict):
+    if not REASON_LOG:
+        return
+    record = {'product': label['name'], 'level': verdict['level'],
+              'decision_source': verdict.get('decision_source'),
+              'rule_level': (verdict.get('guardrail') or {}).get('rule_level'),
+              'model_level': (verdict.get('guardrail') or {}).get('model_level'),
+              'model_latency_ms': (verdict.get('guardrail') or {}).get('model_latency_ms'),
+              'hits': [h['code'] for h in (verdict.get('guardrail') or {}).get('hits', [])]}
+    try:
+        with open(REASON_LOG, 'a', encoding='utf-8') as handle:
+            handle.write(json.dumps(record, ensure_ascii=False) + '\n')
+    except OSError:
+        pass
+
+
 def build_offline(key):
     d = SAMPLES[key]
     raw = dict(d['ocr'])
@@ -538,7 +743,23 @@ def recognize_job(jpg):
     label = parse_label(raw)
     if label['confidence'] and label['confidence'] < LOW_CONFIDENCE:
         raise Notice('没看清，请靠近一点重拍')
-    return {'label': label, 'verdict': evaluate(label)}
+    verdict = evaluate(label)
+    reason = None
+    if REASON_ENABLED:
+        try:
+            reason = model_reason(label, jpg)
+        except Exception as exc:  # 模型不可用、超时、输出非法：退回规则结论，不阻断扫描
+            verdict['guardrail'] = {'source': 'rule',
+                                    'hits': [{'code': 'no_model',
+                                              'detail': '模型判断不可用：%s' % friendly(exc)}]}
+    if reason is not None:
+        if reason['need_rescan']:
+            raise Notice('没看清，请靠近一点重拍')
+        verdict = guard(label, verdict, reason)
+    if 'decision_source' not in verdict:
+        verdict['decision_source'] = 'rule'
+    log_reason(label, verdict)
+    return {'label': label, 'verdict': verdict}
 
 
 def speech_pcm(text):
@@ -795,7 +1016,7 @@ class Shopper:
             self.last = value
             self.result = value
             self.view = 'result'
-            self.note = '识别完成'
+            self.note = '识别完成 · ' + ('模型判断' if (value.get('verdict') or {}).get('decision_source') in ('model', 'model_guarded') else '规则兜底')
             try:
                 LAST_FILE.write_text(json.dumps(value, ensure_ascii=False))
             except OSError:
